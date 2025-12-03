@@ -1,0 +1,32 @@
+services:
+  frontend:
+    image: callanalysistool-frontend:latest
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - 3000:3000
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:5001
+
+  backend:
+    image: callanalysistool-backend:latest
+    build: ./backend
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+      - "11434:11434"
+    environment:
+      - FLASK_ENV=production
+      - OLLAMA_HOST=http://localhost:11434
+      - DOCKER_CONTAINER=true
+      - TRANSFORMERS_OFFLINE=1
+      - HF_HUB_OFFLINE=1
+      - HF_HOME=/root/.cache/huggingface
+      - TRANSFORMERS_CACHE=/root/.cache/huggingface
+      - SENTENCE_TRANSFORMERS_HOME=/root/.cache/huggingface
+    volumes:
+      - ./backend/data:/app/data:ro
+      - ./backend/output:/app/output
+
+volumes:
+  whisperx_cache:

@@ -3,14 +3,18 @@ import React, { useState, useRef } from "react";
 import { Dispatcher } from "@/types/dispatcher";
 import { v4 as uuidv4 } from "uuid";
 import { uploadFileForAnalysis, calculateGrade } from "@/lib/api";
+import ProgressModal from "./ProgressModal";
+import { useRouter } from "next/navigation";
 
 const UploadFileContainer = () => {
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
-
+  const [uploadProgress, setUploadProgress] = useState<string>("");
+  const [progressPercentage, setProgressPercentage] = useState<number>(0);
+  const [showProgressModal, setShowProgressModal] = useState<boolean>(false);
+  const router = useRouter();
   // Define allowed audio file types
   const allowedTypes = [".zip", ".json"];
 
@@ -79,71 +83,86 @@ const UploadFileContainer = () => {
     }
 
     setIsUploading(true);
+    setShowProgressModal(true);
+    setProgressPercentage(0);
     setUploadProgress("Processing files...");
 
     try {
-      // Group files by dispatcher name
-      const dispatcherMap = new Map<
-        string,
-        { transcriptFiles: File[]; audioFiles: File[] }
-      >();
+      // Transcription + Grading Pipeline
 
-      selectedFiles.forEach((file) => {
-        const filename = file.name;
-        const firstUnderscoreIndex = filename.indexOf("_");
-        const secondUnderscoreIndex = filename.indexOf(
-          "_",
-          firstUnderscoreIndex + 1
+      // ##################################################################################
+      // ###############            ZIP FILE UPLOAD              ##########################
+      // ##################################################################################
+      if (selectedFiles[0].name.endsWith(".zip")) {
+        const formData = new FormData();
+        formData.append("file", selectedFiles[0]);
+        console.log("Zip File");
+        // ##################################################################################
+        // ###############            TRANSCRIPTION              ##########################
+        // ##################################################################################
+        setUploadProgress("Transcribing audio...");
+        const transcriptionResponse = await fetch(
+          "http://localhost:5001/api/transcribe",
+          {
+            method: "POST",
+            body: formData,
+          }
         );
-        const dotIndex = filename.indexOf(".");
+        const transcriptionResult = await transcriptionResponse.json();
+        console.log(transcriptionResult);
+        const foldername = transcriptionResult.foldername;
 
-        if (secondUnderscoreIndex !== -1 && dotIndex !== -1) {
-          const dispatcherName = filename.substring(
-            secondUnderscoreIndex + 1,
-            dotIndex
+        setProgressPercentage(50);
+        setUploadProgress("Transcription complete! Grading transcription...");
+
+        const transcriptionDataResponse = await fetch(
+          `http://localhost:5001/api/transcriptions/${foldername}`
+        );
+
+        if (!transcriptionDataResponse.ok) {
+          throw new Error(
+            `Failed to fetch transcription: ${transcriptionDataResponse.statusText}`
           );
-          const fileExtension = filename.substring(dotIndex);
-
-          // Initialize dispatcher if not exists
-          if (!dispatcherMap.has(dispatcherName)) {
-            dispatcherMap.set(dispatcherName, {
-              transcriptFiles: [],
-              audioFiles: [],
-            });
-          }
-
-          const dispatcherData = dispatcherMap.get(dispatcherName)!;
-
-          // Categorize files based on extension
-          if (fileExtension === ".json") {
-            dispatcherData.transcriptFiles.push(file);
-          } else {
-            dispatcherData.audioFiles.push(file);
-          }
         }
-      });
 
-      // Helper function to update localStorage and notify listeners
-      const updateDispatcherInStorage = (
-        dispatcherName: string,
-        filename: string,
-        grade: number | undefined,
-        isTranscriptFile: boolean
-      ) => {
-        const storedDispatchers = localStorage.getItem("dispatchers");
-        const existingDispatchers: Dispatcher[] = storedDispatchers
-          ? JSON.parse(storedDispatchers)
-          : [];
+        const transcriptionData = await transcriptionDataResponse.json();
 
-        // Find or create dispatcher
-        let dispatcher = existingDispatchers.find(
-          (d) => d.name === dispatcherName
-        );
+        if (!transcriptionData.success) {
+          throw new Error("Failed to get transcription data");
+        }
 
+        // ##################################################################################
+        // ###############            GRADING TRANSCRIPTION              ##########################
+        // ##################################################################################
+        setUploadProgress("Grading transcription... (This may take a while) ");
+
+        const gradeResponse = await fetch("http://localhost:5001/api/grade", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json", // Important: Set JSON content type
+          },
+          body: JSON.stringify(transcriptionData.data), // Send the transcript data directly
+        });
+        const gradeResult = await gradeResponse.json();
+        console.log(gradeResult);
+
+        setProgressPercentage(100);
+        setUploadProgress("Grading complete!");
+
+        // ##################################################################################
+        // ###############            UPDATE LOCAL STORAGE              ##########################
+        // ##################################################################################
+        const transcriptFilename = `${foldername}.json`; // foldername from earlier transcription step
+        const dispatcherName = foldername.split("_")[2] || "Unknown"; // from YYYYMMDD_HHMMSS_dispatcher
+
+        // Create/update dispatcher in localStorage
+        const stored = localStorage.getItem("dispatchers");
+        const dispatchers = stored ? (JSON.parse(stored) as Dispatcher[]) : [];
+
+        let dispatcher = dispatchers.find((d) => d.name === dispatcherName);
         if (!dispatcher) {
-          // Create new dispatcher
           dispatcher = {
-            id: uuidv4(),
+            id: crypto.randomUUID(),
             name: dispatcherName,
             files: {
               transcriptFiles: [],
@@ -151,128 +170,242 @@ const UploadFileContainer = () => {
             },
             grades: {},
           };
-          existingDispatchers.push(dispatcher);
+          dispatchers.push(dispatcher);
         }
 
-        // Add file if not already present
-        if (isTranscriptFile) {
-          if (!dispatcher.files.transcriptFiles.includes(filename)) {
-            dispatcher.files.transcriptFiles.push(filename);
-          }
-          // Update grade
-          if (!dispatcher.grades) {
-            dispatcher.grades = {};
-          }
-          if (grade !== undefined) {
-            dispatcher.grades[filename] = grade;
-          }
-        } else {
-          if (!dispatcher.files.audioFiles.includes(filename)) {
-            dispatcher.files.audioFiles.push(filename);
-          }
+        // Record transcript file (avoid duplicates)
+        if (!dispatcher.files.transcriptFiles.includes(transcriptFilename)) {
+          dispatcher.files.transcriptFiles.push(transcriptFilename);
         }
 
-        // Store updated dispatchers array in localStorage
-        localStorage.setItem(
-          "dispatchers",
-          JSON.stringify(existingDispatchers)
-        );
+        // Store FULL grade object the UI expects
+        const perQuestion =
+          gradeResult?.grades && typeof gradeResult.grades === "object"
+            ? Object.fromEntries(
+                Object.entries(gradeResult.grades).map(([qid, g]: any) => [
+                  qid,
+                  { code: g.code, label: g.label, status: g.status },
+                ])
+              )
+            : {};
 
-        // Dispatch custom event to notify other components
+        if (!dispatcher.grades) {
+          dispatcher.grades = {};
+        }
+        dispatcher.grades[transcriptFilename] = {
+          grade_percentage: Math.round(gradeResult.grade_percentage ?? 0),
+          detected_nature_code: gradeResult.detected_nature_code,
+          per_question: perQuestion,
+        };
+
+        if (
+          foldername &&
+          !dispatcher.files.audioFiles.includes(`${foldername}.wav`)
+        ) {
+          dispatcher.files.audioFiles.push(`${foldername}.wav`);
+        }
+
+        localStorage.setItem("dispatchers", JSON.stringify(dispatchers));
         window.dispatchEvent(new CustomEvent("dispatchersUpdated"));
-      };
 
-      // Helper function to remove a file from selectedFiles by filename
-      const removeFileFromList = (filename: string) => {
-        setSelectedFiles((prev) =>
-          prev.filter((file) => file.name !== filename)
-        );
-      };
-
-      // First, add all audio files to their dispatchers and remove them from the list
-      dispatcherMap.forEach((files, dispatcherName) => {
-        files.audioFiles.forEach((audioFile) => {
-          updateDispatcherInStorage(
-            dispatcherName,
-            audioFile.name,
-            undefined,
-            false
-          );
-          // Remove audio file from selected files list immediately
-          removeFileFromList(audioFile.name);
-        });
-      });
-
-      // Upload JSON files to API and get grades
-      let successCount = 0;
-      let errorCount = 0;
-      const errors: string[] = [];
-
-      for (const [dispatcherName, files] of dispatcherMap.entries()) {
-        // Process each JSON file
-        for (const jsonFile of files.transcriptFiles) {
-          setUploadProgress(`Analyzing ${jsonFile.name}...`);
-
-          try {
-            const apiResponse = await uploadFileForAnalysis(jsonFile);
-            const grade = calculateGrade(apiResponse);
-
-            // Update localStorage immediately after each file is graded
-            updateDispatcherInStorage(
-              dispatcherName,
-              jsonFile.name,
-              grade,
-              true
-            );
-
-            // Remove file from selected files list after successful grading
-            removeFileFromList(jsonFile.name);
-
-            successCount++;
-          } catch (error) {
-            errorCount++;
-            const errorMessage =
-              error instanceof Error ? error.message : "Unknown error";
-            errors.push(`${jsonFile.name}: ${errorMessage}`);
-            console.error(`Error analyzing ${jsonFile.name}:`, error);
-
-            // Still add the file even if grading failed
-            updateDispatcherInStorage(
-              dispatcherName,
-              jsonFile.name,
-              undefined,
-              true
-            );
-
-            // Remove file from selected files list even if grading failed
-            removeFileFromList(jsonFile.name);
-          }
-        }
+        setTimeout(() => {
+          setShowProgressModal(false);
+          router.push(`/records/${dispatcher.id}`);
+        }, 1000);
       }
+      // else {
+      //   ////////////// JSON File Upload (OLD)
+      //   const dispatcherMap = new Map<
+      //     string,
+      //     { transcriptFiles: File[]; audioFiles: File[] }
+      //   >();
 
-      // Show appropriate message based on results
-      if (successCount === 0 && errorCount > 0) {
-        // All files failed
-        alert(
-          `Failed to analyze any files.\n\nErrors:\n${errors
-            .slice(0, 5)
-            .join("\n")}${
-            errors.length > 5 ? `\n...and ${errors.length - 5} more` : ""
-          }\n\nFiles were saved but no grades were calculated.`
-        );
-      } else if (errorCount > 0) {
-        // Some files succeeded, some failed
-        alert(
-          `Successfully analyzed ${successCount} file(s), but ${errorCount} file(s) failed.\n\nFailed files:\n${errors
-            .slice(0, 3)
-            .join("\n")}${
-            errors.length > 3 ? `\n...and ${errors.length - 3} more` : ""
-          }`
-        );
-      } else {
-        // All files succeeded
-        alert(`Successfully stored dispatcher(s) with files and grades!`);
-      }
+      //   selectedFiles.forEach((file) => {
+      //     const filename = file.name;
+      //     const firstUnderscoreIndex = filename.indexOf("_");
+      //     const secondUnderscoreIndex = filename.indexOf(
+      //       "_",
+      //       firstUnderscoreIndex + 1
+      //     );
+      //     const dotIndex = filename.indexOf(".");
+
+      //     if (secondUnderscoreIndex !== -1 && dotIndex !== -1) {
+      //       const dispatcherName = filename.substring(
+      //         secondUnderscoreIndex + 1,
+      //         dotIndex
+      //       );
+      //       const fileExtension = filename.substring(dotIndex);
+
+      //       // Initialize dispatcher if not exists
+      //       if (!dispatcherMap.has(dispatcherName)) {
+      //         dispatcherMap.set(dispatcherName, {
+      //           transcriptFiles: [],
+      //           audioFiles: [],
+      //         });
+      //       }
+
+      //       const dispatcherData = dispatcherMap.get(dispatcherName)!;
+
+      //       // Categorize files based on extension
+      //       if (fileExtension === ".json") {
+      //         dispatcherData.transcriptFiles.push(file);
+      //       } else {
+      //         dispatcherData.audioFiles.push(file);
+      //       }
+      //     }
+      //   });
+
+      //   // Helper function to update localStorage and notify listeners
+      //   const updateDispatcherInStorage = (
+      //     dispatcherName: string,
+      //     filename: string,
+      //     grade: number | undefined,
+      //     isTranscriptFile: boolean
+      //   ) => {
+      //     const storedDispatchers = localStorage.getItem("dispatchers");
+      //     const existingDispatchers: Dispatcher[] = storedDispatchers
+      //       ? JSON.parse(storedDispatchers)
+      //       : [];
+
+      //     // Find or create dispatcher
+      //     let dispatcher = existingDispatchers.find(
+      //       (d) => d.name === dispatcherName
+      //     );
+
+      //     if (!dispatcher) {
+      //       // Create new dispatcher
+      //       dispatcher = {
+      //         id: uuidv4(),
+      //         name: dispatcherName,
+      //         files: {
+      //           transcriptFiles: [],
+      //           audioFiles: [],
+      //         },
+      //         grades: {},
+      //       };
+      //       existingDispatchers.push(dispatcher);
+      //     }
+
+      //     // Add file if not already present
+      //     if (isTranscriptFile) {
+      //       if (!dispatcher.files.transcriptFiles.includes(filename)) {
+      //         dispatcher.files.transcriptFiles.push(filename);
+      //       }
+      //       // Update grade
+      //       if (!dispatcher.grades) {
+      //         dispatcher.grades = {};
+      //       }
+      //       if (grade !== undefined) {
+      //         dispatcher.grades[filename] = grade;
+      //       }
+      //     } else {
+      //       if (!dispatcher.files.audioFiles.includes(filename)) {
+      //         dispatcher.files.audioFiles.push(filename);
+      //       }
+      //     }
+
+      //     // Store updated dispatchers array in localStorage
+      //     localStorage.setItem(
+      //       "dispatchers",
+      //       JSON.stringify(existingDispatchers)
+      //     );
+
+      //     // Dispatch custom event to notify other components
+      //     window.dispatchEvent(new CustomEvent("dispatchersUpdated"));
+      //   };
+
+      //   // Helper function to remove a file from selectedFiles by filename
+      //   const removeFileFromList = (filename: string) => {
+      //     setSelectedFiles((prev) =>
+      //       prev.filter((file) => file.name !== filename)
+      //     );
+      //   };
+
+      //   // First, add all audio files to their dispatchers and remove them from the list
+      //   dispatcherMap.forEach((files, dispatcherName) => {
+      //     files.audioFiles.forEach((audioFile) => {
+      //       updateDispatcherInStorage(
+      //         dispatcherName,
+      //         audioFile.name,
+      //         undefined,
+      //         false
+      //       );
+      //       // Remove audio file from selected files list immediately
+      //       removeFileFromList(audioFile.name);
+      //     });
+      //   });
+
+      //   // Upload JSON files to API and get grades
+      //   let successCount = 0;
+      //   let errorCount = 0;
+      //   const errors: string[] = [];
+
+      //   for (const [dispatcherName, files] of dispatcherMap.entries()) {
+      //     // Process each JSON file
+      //     for (const jsonFile of files.transcriptFiles) {
+      //       setUploadProgress(`Analyzing ${jsonFile.name}...`);
+
+      //       try {
+      //         const apiResponse = await uploadFileForAnalysis(jsonFile);
+      //         const grade = calculateGrade(apiResponse);
+
+      //         // Update localStorage immediately after each file is graded
+      //         updateDispatcherInStorage(
+      //           dispatcherName,
+      //           jsonFile.name,
+      //           grade,
+      //           true
+      //         );
+
+      //         // Remove file from selected files list after successful grading
+      //         removeFileFromList(jsonFile.name);
+
+      //         successCount++;
+      //       } catch (error) {
+      //         errorCount++;
+      //         const errorMessage =
+      //           error instanceof Error ? error.message : "Unknown error";
+      //         errors.push(`${jsonFile.name}: ${errorMessage}`);
+      //         console.error(`Error analyzing ${jsonFile.name}:`, error);
+
+      //         // Still add the file even if grading failed
+      //         updateDispatcherInStorage(
+      //           dispatcherName,
+      //           jsonFile.name,
+      //           undefined,
+      //           true
+      //         );
+
+      //         // Remove file from selected files list even if grading failed
+      //         removeFileFromList(jsonFile.name);
+      //       }
+      //     }
+      //   }
+
+      //   // Show appropriate message based on results
+      //   if (successCount === 0 && errorCount > 0) {
+      //     // All files failed
+      //     alert(
+      //       `Failed to analyze any files.\n\nErrors:\n${errors
+      //         .slice(0, 5)
+      //         .join("\n")}${
+      //         errors.length > 5 ? `\n...and ${errors.length - 5} more` : ""
+      //       }\n\nFiles were saved but no grades were calculated.`
+      //     );
+      //   } else if (errorCount > 0) {
+      //     // Some files succeeded, some failed
+      //     alert(
+      //       `Successfully analyzed ${successCount} file(s), but ${errorCount} file(s) failed.\n\nFailed files:\n${errors
+      //         .slice(0, 3)
+      //         .join("\n")}${
+      //         errors.length > 3 ? `\n...and ${errors.length - 3} more` : ""
+      //       }`
+      //     );
+      //   } else {
+      //     // All files succeeded
+      //     alert(`Successfully stored dispatcher(s) with files and grades!`);
+      //   }
+      // }
     } catch (error) {
       console.error("Upload error:", error);
       alert(
@@ -407,6 +540,11 @@ const UploadFileContainer = () => {
               }`}
         </button>
       </div>
+      <ProgressModal
+        isOpen={isUploading}
+        progress={progressPercentage}
+        currentStep={uploadProgress}
+      />
     </div>
   );
 };
